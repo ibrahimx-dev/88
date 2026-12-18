@@ -409,7 +409,6 @@ export async function discoverBrandReels(params: {
         caption: item.caption ?? null,
         published_at: item.timestamp ?? new Date().toISOString(),
         media_product_type: item.media_product_type ?? "REELS",
-        brand_name: brand.brand_name,
         ...(brand.id ? { brand_account_id: brand.id } : {}),
         ...(matchedChannel?.id
           ? { influencer_channel_id: matchedChannel.id }
@@ -422,15 +421,20 @@ export async function discoverBrandReels(params: {
         .select("id")
         .single();
 
-      // Fallback if 005_brand_monitoring.sql columns aren't in schema cache yet
-      if (
-        upsertError?.message.includes("media_product_type") ||
-        upsertError?.message.includes("brand_account_id") ||
-        upsertError?.message.includes("brand_name")
-      ) {
+      // Only drop the specific optional column missing from schema cache — never drop brand_account_id unnecessarily
+      if (upsertError?.message.includes("media_product_type")) {
         delete upsertRow.media_product_type;
+        const retry = await adminSupabase
+          .from("reels")
+          .upsert(upsertRow, { onConflict: "instagram_media_id" })
+          .select("id")
+          .single();
+        upserted = retry.data;
+        upsertError = retry.error;
+      }
+
+      if (upsertError?.message.includes("brand_account_id")) {
         delete upsertRow.brand_account_id;
-        delete upsertRow.brand_name;
         const retry = await adminSupabase
           .from("reels")
           .upsert(upsertRow, { onConflict: "instagram_media_id" })

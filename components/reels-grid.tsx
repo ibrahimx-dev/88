@@ -3,6 +3,7 @@
 import { useState, useMemo } from "react";
 import { Eye, Heart, MessageCircle, Radio, Share2, Film, ChevronDown, X } from "lucide-react";
 import { ReelThumbnail } from "@/components/reel-thumbnail";
+import { matchesBrandFilter } from "@/lib/brand-filter";
 import type { ApprovalStatus, Brand, Reel, ReelMetric } from "@/lib/types";
 
 // ─── helpers ────────────────────────────────────────────────────────────────
@@ -49,8 +50,10 @@ export interface ReelEntry {
     } | null;
   };
   metric: ReelMetric | null;
+  brandAccountId: string | null;
   /** Pre-resolved server-side: brand_accounts.brand_name → reel.brand_name → influencer_channels.brand_name */
   brandName: string | null;
+  instagramHandle: string | null;
 }
 
 type SortKey =
@@ -74,19 +77,59 @@ const SORT_OPTIONS: { value: SortKey; label: string }[] = [
 
 interface ReelsGridProps {
   entries: ReelEntry[];
-  brands: Pick<Brand, "id" | "brand_name">[];
+  brands: Pick<Brand, "id" | "brand_name" | "instagram_handle">[];
 }
 
 export function ReelsGrid({ entries, brands }: ReelsGridProps) {
   const [brandFilter, setBrandFilter] = useState<string>("all");
   const [sortKey, setSortKey] = useState<SortKey>("date_desc");
 
+  const selectedBrand = useMemo(
+    () =>
+      brandFilter === "all"
+        ? null
+        : brands.find((b) => b.id === brandFilter) ?? null,
+    [brands, brandFilter]
+  );
+
   const filtered = useMemo(() => {
-    if (brandFilter === "all") return entries;
-    return entries.filter(
-      (e) => (e.brandName?.trim().toLowerCase() ?? "") === brandFilter
+    if (brandFilter === "all" || !selectedBrand) return entries;
+    return entries.filter((e) =>
+      matchesBrandFilter(
+        {
+          brandAccountId: e.brandAccountId ?? e.reel.brand_account_id ?? null,
+          brandName: e.brandName,
+          instagramHandle: e.instagramHandle,
+        },
+        selectedBrand
+      )
     );
-  }, [entries, brandFilter]);
+  }, [entries, brandFilter, selectedBrand]);
+
+  const kpiCards = useMemo(() => {
+    let views = 0;
+    let reach = 0;
+    let likes = 0;
+    let shares = 0;
+    let comments = 0;
+
+    for (const { metric } of filtered) {
+      if (!metric) continue;
+      views += Number(metric.views ?? 0);
+      reach += Number(metric.reach ?? 0);
+      likes += Number(metric.likes ?? 0);
+      shares += Number(metric.shares ?? 0);
+      comments += Number(metric.comments ?? 0);
+    }
+
+    return [
+      { label: "Total Views", value: views, icon: Eye },
+      { label: "Total Reach", value: reach, icon: Radio },
+      { label: "Total Likes", value: likes, icon: Heart },
+      { label: "Total Shares", value: shares, icon: Share2 },
+      { label: "Total Comments", value: comments, icon: MessageCircle },
+    ];
+  }, [filtered]);
 
   const sorted = useMemo(() => {
     return [...filtered].sort((a, b) => {
@@ -109,11 +152,7 @@ export function ReelsGrid({ entries, brands }: ReelsGridProps) {
     });
   }, [filtered, sortKey]);
 
-  const activeBrandLabel =
-    brandFilter === "all"
-      ? null
-      : brands.find((b) => b.brand_name.toLowerCase() === brandFilter.toLowerCase())
-          ?.brand_name ?? brandFilter;
+  const activeBrandLabel = selectedBrand?.brand_name ?? null;
 
   function resetFilters() {
     setBrandFilter("all");
@@ -121,7 +160,31 @@ export function ReelsGrid({ entries, brands }: ReelsGridProps) {
   }
 
   return (
-    <section className="space-y-4">
+    <div className="space-y-8">
+      {/* ── KPI summary cards (reflect active brand filter) ── */}
+      <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
+        {kpiCards.map((card) => {
+          const Icon = card.icon;
+          return (
+            <div
+              key={card.label}
+              className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium uppercase tracking-wide text-slate-500">
+                  {card.label}
+                </span>
+                <Icon className="h-4 w-4 text-indigo-600" />
+              </div>
+              <p className="mt-2.5 text-2xl font-bold text-slate-900">
+                {formatNumber(card.value)}
+              </p>
+            </div>
+          );
+        })}
+      </div>
+
+      <section className="space-y-4">
       {/* ── header row ── */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
@@ -146,7 +209,7 @@ export function ReelsGrid({ entries, brands }: ReelsGridProps) {
               >
                 <option value="all">All Brands</option>
                 {brands.map((b) => (
-                  <option key={b.id} value={b.brand_name.toLowerCase()}>
+                  <option key={b.id} value={b.id}>
                     {b.brand_name}
                   </option>
                 ))}
@@ -172,9 +235,9 @@ export function ReelsGrid({ entries, brands }: ReelsGridProps) {
 
           {/* Result count + reset */}
           <span className="text-xs text-slate-500 whitespace-nowrap">
-            {sorted.length === entries.length
-              ? `${entries.length} Reel${entries.length !== 1 ? "s" : ""}`
-              : `${sorted.length} of ${entries.length} Reel${entries.length !== 1 ? "s" : ""}`}
+            {brandFilter !== "all"
+              ? `${sorted.length} Reel${sorted.length !== 1 ? "s" : ""}`
+              : `${entries.length} Reel${entries.length !== 1 ? "s" : ""}`}
           </span>
 
           {(brandFilter !== "all" || sortKey !== "date_desc") && (
@@ -303,6 +366,7 @@ export function ReelsGrid({ entries, brands }: ReelsGridProps) {
           })}
         </div>
       )}
-    </section>
+      </section>
+    </div>
   );
 }

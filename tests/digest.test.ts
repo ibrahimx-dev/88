@@ -10,9 +10,12 @@ import {
   groupReelsByBrand,
   isBrandDigestDue,
   normalizePermalink,
+  partitionBrandsForDigest,
   type BrandDigestItem,
   type DigestTopReel,
 } from "../lib/slack.ts";
+import { buildNoPostMessage } from "../lib/no-post-message.ts";
+import { matchesBrandFilter } from "../lib/brand-filter.ts";
 
 test("groupAndSortReelsByReach sorts influencers and Reels by highest reach first", () => {
   const reels: DigestTopReel[] = [
@@ -401,4 +404,123 @@ test("filterTrialReelDuplicates removes low-engagement Trial Reel duplicate whil
   assert.equal(kept.length, 1);
   assert.equal(kept[0].id, "18065075402543076");
   assert.deepEqual(removedIds, ["18116835722143798"]);
+});
+
+test("partitionBrandsForDigest puts brands with Reels first (Group 1) and brands without Reels second (Group 2)", () => {
+  const configuredBrands = [
+    { id: "b1", brand_name: "cincoindia", slack_channel_id: "C111" },
+    { id: "b2", brand_name: "Milkymist", slack_channel_id: "C222" },
+    { id: "b3", brand_name: "Sathya", slack_channel_id: null },
+  ];
+
+  const items: BrandDigestItem[] = [
+    {
+      brandName: "milkymist",
+      handle: "@milkymistdairy",
+      campaignTag: null,
+      permalink: "https://www.instagram.com/reel/MM1/",
+      views: 5000,
+      reach: 4200,
+      likes: 120,
+      comments: 8,
+      shares: 15,
+      reshares: null,
+      priorViews: 4800,
+      priorReach: 4000,
+      priorLikes: 110,
+      priorComments: 7,
+      priorShares: 14,
+    },
+  ];
+
+  const brandGroups = groupReelsByBrand(items);
+  const { withReels, withoutReels } = partitionBrandsForDigest(
+    configuredBrands,
+    brandGroups
+  );
+
+  assert.equal(withReels.length, 1);
+  assert.equal(withReels[0].brandName, "Milkymist");
+  assert.equal(withReels[0].items.length, 1);
+
+  assert.equal(withoutReels.length, 2);
+  assert.deepEqual(
+    withoutReels.map((b) => b.brandName),
+    ["cincoindia", "Sathya"]
+  );
+});
+
+test("Group 1 and Group 2 Slack messages use '📊 Reel stats: <Brand Name>' and no-post warning format", () => {
+  const noPost = buildNoPostMessage("Sathya", "Monday", "7 Dec 2026");
+  assert.equal(noPost.blocks[0].text.text, "📊 Reel stats: Sathya");
+  assert.equal(
+    noPost.blocks[1].text.text,
+    ":warning: No post was published by Sathya last week on Monday, 7 Dec 2026."
+  );
+
+  const digestBlocks = buildDailyDigestBlocks({
+    workspaceName: "88_Stream",
+    clientName: "Milkymist",
+    dateLabel: "14 Dec 2026 (IST)",
+    windowLabel: "Last Monday (7 Dec 2026 IST)",
+    trackedReelsCount: 1,
+    totals: { views: 100, reach: 80, likes: 10, comments: 2, shares: 1 },
+    deltas: { views: 0, reach: 0, likes: 0, comments: 0, shares: 0 },
+    topReels: [
+      {
+        handle: "@milkymistdairy",
+        campaignTag: null,
+        permalink: "https://www.instagram.com/reel/MM1/",
+        views: 100,
+        reach: 80,
+        likes: 10,
+        comments: 2,
+        shares: 1,
+        reshares: null,
+      },
+    ],
+  });
+
+  const header = digestBlocks[0] as { type: string; text: { text: string } };
+  assert.equal(header.text.text, "📊 Reel stats: Milkymist");
+});
+
+test("matchesBrandFilter matches Reels by brandAccountId, brandName, or instagramHandle fallback", () => {
+  const cinco = {
+    id: "brand-cinco-id",
+    brand_name: "cincoindia",
+    instagram_handle: "@cincoindia",
+  };
+  const milkymist = {
+    id: "brand-mm-id",
+    brand_name: "Milkymist",
+    instagram_handle: "milkymistdairy",
+  };
+
+  // 1. Matches by stable brandAccountId even if brandName/handle are missing
+  assert.equal(
+    matchesBrandFilter({ brandAccountId: "brand-cinco-id", brandName: null }, cinco),
+    true
+  );
+  // 2. Matches by case-insensitive brandName when brandAccountId is missing
+  assert.equal(
+    matchesBrandFilter({ brandAccountId: null, brandName: "CincoIndia" }, cinco),
+    true
+  );
+  // 3. Matches by normalized instagramHandle when both brandAccountId and brandName are missing
+  assert.equal(
+    matchesBrandFilter(
+      { brandAccountId: null, brandName: null, instagramHandle: "cincoindia" },
+      cinco
+    ),
+    true
+  );
+  // 4. Does not match a different brand
+  assert.equal(
+    matchesBrandFilter(
+      { brandAccountId: "brand-cinco-id", brandName: "cincoindia" },
+      milkymist
+    ),
+    false
+  );
 });

@@ -621,7 +621,7 @@ export function buildDailyDigestBlocks(params: {
       type: "header",
       text: {
         type: "plain_text",
-        text: `${headingClient} — Weekly Reel Reach Digest`,
+        text: `📊 Reel stats: ${headingClient}`.slice(0, 150),
         emoji: true,
       },
     },
@@ -752,6 +752,82 @@ export function buildDailyDigestBlocks(params: {
   }
 
   return blocks;
+}
+
+export interface BrandDigestPartition<T> {
+  withReels: Array<{
+    brand: T | null;
+    brandName: string;
+    items: BrandDigestItem[];
+  }>;
+  withoutReels: Array<{
+    brand: T;
+    brandName: string;
+  }>;
+}
+
+/**
+ * Partitions all configured brands into two ordered groups:
+ * 1. `withReels`: Brands that published at least one Reel on the target date.
+ * 2. `withoutReels`: Brands that published zero Reels on the target date.
+ */
+export function partitionBrandsForDigest<
+  T extends { brand_name?: string | null }
+>(
+  brands: T[],
+  brandGroups: Map<string, BrandDigestItem[]>
+): BrandDigestPartition<T> {
+  const byLowerName = new Map<
+    string,
+    { brandName: string; items: BrandDigestItem[] }
+  >();
+
+  for (const [brandName, items] of brandGroups.entries()) {
+    const key = brandName.trim().toLowerCase();
+    const existing = byLowerName.get(key);
+    if (existing) {
+      existing.items.push(...items);
+    } else {
+      byLowerName.set(key, { brandName, items: [...items] });
+    }
+  }
+
+  const withReels: BrandDigestPartition<T>["withReels"] = [];
+  const withoutReels: BrandDigestPartition<T>["withoutReels"] = [];
+  const matchedKeys = new Set<string>();
+
+  for (const brand of brands) {
+    const brandName = String(brand.brand_name ?? "").trim();
+    if (!brandName) continue;
+    const key = brandName.toLowerCase();
+    const group = byLowerName.get(key);
+
+    if (group && group.items.length > 0) {
+      matchedKeys.add(key);
+      withReels.push({
+        brand,
+        brandName,
+        items: group.items,
+      });
+    } else {
+      withoutReels.push({
+        brand,
+        brandName,
+      });
+    }
+  }
+
+  for (const [key, group] of byLowerName.entries()) {
+    if (!matchedKeys.has(key) && group.items.length > 0) {
+      withReels.push({
+        brand: null,
+        brandName: group.brandName,
+        items: group.items,
+      });
+    }
+  }
+
+  return { withReels, withoutReels };
 }
 
 export async function postSlackMessage(params: {

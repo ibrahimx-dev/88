@@ -6,6 +6,7 @@ import {
   getLastWeekSameWeekdayRangeIst,
   groupReelsByBrand,
   isBrandDigestDue,
+  partitionBrandsForDigest,
   postSlackMessage,
   type BrandDigestItem,
 } from "@/lib/slack";
@@ -102,75 +103,6 @@ function targetDateLabels(startIso: string) {
   return formatCalendarDate(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate());
 }
 
-// ─── helper: post a no-post message per matching brand ────────────────────────
-async function sendNoPostMessages(
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  adminSupabase: SupabaseClient<any, any, any>,
-  params: {
-    workspace: Workspace;
-    matchingBrands: Array<{
-      id?: string | null;
-      brand_name?: string | null;
-      slack_channel_id?: string | null;
-      digest_time?: string | null;
-      digest_timezone?: string | null;
-    }>;
-    weekday: string;
-    dateLabel: string;
-    periodStartIso: string;
-    periodEndIso: string;
-    botToken: string;
-    now: Date;
-  }
-): Promise<{ brandsSent: string[]; slackError?: string }> {
-  const { workspace, matchingBrands, weekday, dateLabel, periodStartIso, periodEndIso, botToken, now } = params;
-  const brandsSent: string[] = [];
-  let slackError: string | undefined;
-
-  for (const b of matchingBrands) {
-    const channelId = (b.slack_channel_id as string | null | undefined) ?? workspace.digest_channel_id;
-    if (!channelId) continue;
-
-    const tz = String(b.digest_timezone || "Asia/Kolkata");
-    const { dateKey } = isBrandDigestDue(now, String(b.digest_time || "19:00"), tz);
-
-    const alreadySent = await hasDigestBeenSentForPeriod(adminSupabase, {
-      workspaceId: workspace.id,
-      brandKey: String(b.id || b.brand_name).toLowerCase(),
-      dateKey,
-      periodStartIso,
-      periodEndIso,
-    });
-    if (alreadySent) continue;
-
-    const brandName = String(b.brand_name ?? "");
-    const msg = buildNoPostMessage(brandName, weekday, dateLabel);
-    const slackRes = await postSlackMessage({
-      token: botToken,
-      channel: channelId,
-      text: msg.text,
-      blocks: msg.blocks,
-    });
-
-    if (slackRes.ok) {
-      brandsSent.push(brandName);
-      await recordDigestDelivery(adminSupabase, {
-        workspaceId: workspace.id,
-        brandKey: String(b.id || b.brand_name).toLowerCase(),
-        dateKey,
-        periodStartIso,
-        periodEndIso,
-        channelId,
-        messageTs: slackRes.ts,
-      });
-    } else {
-      slackError = slackRes.error ?? "Slack post failed";
-    }
-  }
-
-  return { brandsSent, slackError };
-}
-
 /**
  * Syncs Reels & insights, then posts a Slack digest in IST (`Asia/Kolkata`)
  * strictly for Reels published on the exact calendar day 7 days ago (`today_ist - 7 days`).
@@ -219,6 +151,7 @@ export async function runWorkspaceDailyDigest(
 
   const brandChannelById = new Map<string, string>();
   const brandHandleById = new Map<string, string>();
+  const brandNameById = new Map<string, string>();
   const matchingBrands = (brandRows ?? []).filter((b) =>
     brandFilterNorm
       ? String(b.brand_name ?? "")
@@ -233,6 +166,9 @@ export async function runWorkspaceDailyDigest(
     }
     if (b.id && b.instagram_handle) {
       brandHandleById.set(b.id, b.instagram_handle);
+    }
+    if (b.id && b.brand_name) {
+      brandNameById.set(b.id, b.brand_name);
     }
   }
 
@@ -283,6 +219,25 @@ export async function runWorkspaceDailyDigest(
     }
   }
 
+  // Validate every matching brand has a Slack channel or workspace fallback channel
+  const missingChannelBrands = matchingBrands
+    .filter((b) => !(b.slack_channel_id || workspace.digest_channel_id))
+    .map((b) => String(b.brand_name || "Unnamed Brand"));
+
+  if (missingChannelBrands.length > 0) {
+    return {
+      workspaceId: workspace.id,
+      workspaceName: workspace.name,
+      discoveredCount: 0,
+      syncedCount: 0,
+      targetDateIst: targetDateLabel,
+      totals: { ...emptyTotals },
+      deltas: { ...emptyTotals },
+      postedToSlack: false,
+      slackError: `Missing Slack channel for brand(s): ${missingChannelBrands.join(", ")}. Set a brand Slack channel on Brand Accounts or a fallback channel in Integrations & Settings.`,
+    };
+  }
+
   // 1. Auto-discover brand Reels & sync fresh metrics from Meta Graph API
   const syncResult = await syncWorkspaceMetrics(adminSupabase, workspace, {
     brandFilter: brandFilterNorm || undefined,
@@ -292,7 +247,7 @@ export async function runWorkspaceDailyDigest(
   let { data: reels, error: reelsError } = await adminSupabase
     .from("reels")
     .select(
-      "id, permalink, caption, instagram_media_id, published_at, brand_account_id, brand_name, influencer_channels(influencer_handle, campaign_tag, brand_name, reel_url)"
+      "id, permalink, caption, instagram_media_id, published_at, is_shared_to_feed, brand_account_id, influencer_channels(influencer_handle, campaign_tag, brand_name, reel_url)"
     )
     .eq("workspace_id", workspace.id)
     .gte("published_at", range.startIso)
@@ -300,14 +255,15 @@ export async function runWorkspaceDailyDigest(
     .order("published_at", { ascending: false });
 
   if (
-    reelsError?.message.includes("brand_name") ||
     reelsError?.message.includes("brand_account_id") ||
-    reelsError?.message.includes("reel_url")
+    reelsError?.message.includes("reel_url") ||
+    reelsError?.message.includes("is_shared_to_feed") ||
+    reelsError?.message.includes("brand_name")
   ) {
     const retry = await adminSupabase
       .from("reels")
       .select(
-        "id, permalink, caption, instagram_media_id, published_at, influencer_channels(influencer_handle, campaign_tag)"
+        "id, permalink, caption, instagram_media_id, published_at, brand_account_id, is_shared_to_feed, influencer_channels(influencer_handle, campaign_tag)"
       )
       .eq("workspace_id", workspace.id)
       .gte("published_at", range.startIso)
@@ -321,58 +277,13 @@ export async function runWorkspaceDailyDigest(
     throw new Error(`Failed to fetch reels for digest: ${reelsError.message}`);
   }
 
-  // 3. No reels on the target date → post a "no post" message per brand instead of skipping.
-  if (!reels || reels.length === 0) {
-    const botToken = workspace.slack_bot_token || process.env.SLACK_BOT_TOKEN;
-    if (!botToken) {
-      return {
-        workspaceId: workspace.id,
-        workspaceName: workspace.name,
-        discoveredCount: syncResult.discoveredCount,
-        syncedCount: syncResult.syncedCount,
-        targetDateIst: targetDateLabel,
-        totals: { ...emptyTotals },
-        deltas: { ...emptyTotals },
-        postedToSlack: false,
-        slackError: "Missing Slack Bot Token in workspace settings.",
-        ...(syncResult.warnings.length > 0 ? { syncWarnings: syncResult.warnings } : {}),
-      };
-    }
-
-    const { weekday, date: dateLabel } = targetDateLabels(range.startIso);
-    const { brandsSent, slackError } = await sendNoPostMessages(adminSupabase, {
-      workspace,
-      matchingBrands,
-      weekday,
-      dateLabel,
-      periodStartIso: range.startIso,
-      periodEndIso: range.endIso,
-      botToken,
-      now,
-    });
-
-    return {
-      workspaceId: workspace.id,
-      workspaceName: workspace.name,
-      discoveredCount: syncResult.discoveredCount,
-      syncedCount: syncResult.syncedCount,
-      targetDateIst: targetDateLabel,
-      totals: { ...emptyTotals },
-      deltas: { ...emptyTotals },
-      postedToSlack: brandsSent.length > 0,
-      ...(brandsSent.length > 0 ? { brandsSent } : {}),
-      ...(slackError && brandsSent.length === 0 ? { slackError } : {}),
-      ...(syncResult.warnings.length > 0 ? { syncWarnings: syncResult.warnings } : {}),
-    };
-  }
-
   const totals: MetricTotals = { ...emptyTotals, reshares: 0 };
   const previousTotals: MetricTotals = { ...emptyTotals };
   const items: BrandDigestItem[] = [];
   const brandTargetChannel = new Map<string, string>();
   const twentyHoursAgoMs = now.getTime() - 20 * 60 * 60 * 1000;
 
-  for (const reel of reels) {
+  for (const reel of reels ?? []) {
     if (
       (reel as { is_shared_to_feed?: boolean | null }).is_shared_to_feed ===
       false
@@ -439,6 +350,7 @@ export async function runWorkspaceDailyDigest(
       .brand_account_id;
     const brandName =
       options?.clientName ||
+      (brandId ? brandNameById.get(brandId) : undefined) ||
       (reel as { brand_name?: string | null }).brand_name ||
       chObj?.brand_name ||
       chObj?.campaign_tag ||
@@ -491,52 +403,6 @@ export async function runWorkspaceDailyDigest(
       timestamp: it.publishedAt ?? null,
     }))
   );
-
-  // All reels were trial duplicates → post a "no post" message per brand.
-  if (dedupedItems.length === 0) {
-    delete totals.reshares;
-    const botToken = workspace.slack_bot_token || process.env.SLACK_BOT_TOKEN;
-    if (!botToken) {
-      return {
-        workspaceId: workspace.id,
-        workspaceName: workspace.name,
-        discoveredCount: syncResult.discoveredCount,
-        syncedCount: syncResult.syncedCount,
-        targetDateIst: targetDateLabel,
-        totals: { ...emptyTotals },
-        deltas: { ...emptyTotals },
-        postedToSlack: false,
-        slackError: "Missing Slack Bot Token in workspace settings.",
-        ...(syncResult.warnings.length > 0 ? { syncWarnings: syncResult.warnings } : {}),
-      };
-    }
-
-    const { weekday, date: dateLabel } = targetDateLabels(range.startIso);
-    const { brandsSent, slackError } = await sendNoPostMessages(adminSupabase, {
-      workspace,
-      matchingBrands,
-      weekday,
-      dateLabel,
-      periodStartIso: range.startIso,
-      periodEndIso: range.endIso,
-      botToken,
-      now,
-    });
-
-    return {
-      workspaceId: workspace.id,
-      workspaceName: workspace.name,
-      discoveredCount: syncResult.discoveredCount,
-      syncedCount: syncResult.syncedCount,
-      targetDateIst: targetDateLabel,
-      totals: { ...emptyTotals },
-      deltas: { ...emptyTotals },
-      postedToSlack: brandsSent.length > 0,
-      ...(brandsSent.length > 0 ? { brandsSent } : {}),
-      ...(slackError && brandsSent.length === 0 ? { slackError } : {}),
-      ...(syncResult.warnings.length > 0 ? { syncWarnings: syncResult.warnings } : {}),
-    };
-  }
 
   totals.views = 0;
   totals.reach = 0;
@@ -599,15 +465,66 @@ export async function runWorkspaceDailyDigest(
   }).format(now);
 
   const brandGroups = groupReelsByBrand(dedupedItems);
+  const { withReels, withoutReels } = partitionBrandsForDigest(
+    matchingBrands,
+    brandGroups
+  );
+
+  // Also ensure any ad-hoc brand group without a brand_accounts row has a channel
+  const extraMissingChannels = withReels
+    .filter((entry) => {
+      const ch =
+        entry.brand?.slack_channel_id ||
+        brandTargetChannel.get(entry.brandName) ||
+        workspace.digest_channel_id;
+      return !ch;
+    })
+    .map((entry) => entry.brandName);
+
+  if (extraMissingChannels.length > 0) {
+    return {
+      workspaceId: workspace.id,
+      workspaceName: workspace.name,
+      discoveredCount: syncResult.discoveredCount,
+      syncedCount: syncResult.syncedCount,
+      targetDateIst: targetDateLabel,
+      totals,
+      deltas,
+      postedToSlack: false,
+      ...(syncResult.warnings.length > 0
+        ? { syncWarnings: syncResult.warnings }
+        : {}),
+      slackError: `Missing Slack channel for brand(s): ${extraMissingChannels.join(", ")}. Set a brand Slack channel on Brand Accounts or a fallback channel in Integrations & Settings.`,
+    };
+  }
+
   const brandsSent: string[] = [];
   let lastSlackError: string | undefined;
 
-  for (const [brandName, brandItems] of brandGroups.entries()) {
+  // Group 1 (First): Brands that HAVE published Reel(s) on the target date
+  for (const { brand, brandName, items: brandItems } of withReels) {
     const targetChannel =
-      brandTargetChannel.get(brandName) || workspace.digest_channel_id;
-    if (!targetChannel) {
-      lastSlackError = `No Slack channel configured for brand "${brandName}". Set a channel on the Brand Accounts page or set a fallback channel in Integrations & Settings.`;
-      continue;
+      brand?.slack_channel_id ||
+      brandTargetChannel.get(brandName) ||
+      workspace.digest_channel_id!;
+
+    const tz = String(brand?.digest_timezone || "Asia/Kolkata");
+    const { dateKey } = isBrandDigestDue(
+      now,
+      String(brand?.digest_time || "19:00"),
+      tz
+    );
+    const brandKey = String(brand?.id || brandName).toLowerCase();
+
+    if (options?.respectSchedule) {
+      const alreadySent = await hasDigestBeenSentForPeriod(adminSupabase, {
+        workspaceId: workspace.id,
+        brandKey,
+        dateKey,
+        periodStartIso: range.startIso,
+        periodEndIso: range.endIso,
+      });
+      if (alreadySent) continue;
     }
 
     const brandTotals: MetricTotals = { ...emptyTotals };
@@ -657,25 +574,15 @@ export async function runWorkspaceDailyDigest(
     const slackRes = await postSlackMessage({
       token: botToken,
       channel: targetChannel,
-      text: `${brandName} — ${targetDateLabel} Reel Reach Digest`,
+      text: `📊 Reel stats: ${brandName} — ${targetDateLabel}`,
       blocks,
     });
 
     if (slackRes.ok) {
       brandsSent.push(brandName);
-      const matchedBrand = matchingBrands.find(
-        (b) =>
-          String(b.brand_name ?? "").toLowerCase() === brandName.toLowerCase()
-      );
-      const tz = String(matchedBrand?.digest_timezone || "Asia/Kolkata");
-      const { dateKey } = isBrandDigestDue(
-        now,
-        String(matchedBrand?.digest_time || "19:00"),
-        tz
-      );
       await recordDigestDelivery(adminSupabase, {
         workspaceId: workspace.id,
-        brandKey: String(matchedBrand?.id || brandName).toLowerCase(),
+        brandKey,
         dateKey,
         periodStartIso: range.startIso,
         periodEndIso: range.endIso,
@@ -684,6 +591,57 @@ export async function runWorkspaceDailyDigest(
       });
     } else {
       lastSlackError = slackRes.error ?? "Slack post failed";
+    }
+  }
+
+  // Group 2 (Second): Brands that published NO Reels on the target date
+  if (withoutReels.length > 0) {
+    const { weekday, date: dateLabel } = targetDateLabels(range.startIso);
+
+    for (const { brand, brandName } of withoutReels) {
+      const targetChannel =
+        brand.slack_channel_id || workspace.digest_channel_id!;
+      const tz = String(brand.digest_timezone || "Asia/Kolkata");
+      const { dateKey } = isBrandDigestDue(
+        now,
+        String(brand.digest_time || "19:00"),
+        tz
+      );
+      const brandKey = String(brand.id || brandName).toLowerCase();
+
+      if (options?.respectSchedule) {
+        const alreadySent = await hasDigestBeenSentForPeriod(adminSupabase, {
+          workspaceId: workspace.id,
+          brandKey,
+          dateKey,
+          periodStartIso: range.startIso,
+          periodEndIso: range.endIso,
+        });
+        if (alreadySent) continue;
+      }
+
+      const msg = buildNoPostMessage(brandName, weekday, dateLabel);
+      const slackRes = await postSlackMessage({
+        token: botToken,
+        channel: targetChannel,
+        text: msg.text,
+        blocks: msg.blocks,
+      });
+
+      if (slackRes.ok) {
+        brandsSent.push(brandName);
+        await recordDigestDelivery(adminSupabase, {
+          workspaceId: workspace.id,
+          brandKey,
+          dateKey,
+          periodStartIso: range.startIso,
+          periodEndIso: range.endIso,
+          channelId: targetChannel,
+          messageTs: slackRes.ts,
+        });
+      } else {
+        lastSlackError = slackRes.error ?? "Slack post failed";
+      }
     }
   }
 

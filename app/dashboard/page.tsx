@@ -28,25 +28,83 @@ async function OverviewContent() {
   const supabase = createAdminClient();
   const workspace = await getOrCreateActiveWorkspace(supabase);
 
+  // ── fetch brands for filter dropdown & per-brand reel queries ────────────
+  let brands: Pick<Brand, "id" | "brand_name" | "instagram_handle">[] = [];
+  try {
+    const { data: brandRows } = await supabase
+      .from("brand_accounts")
+      .select("id, brand_name, instagram_handle")
+      .eq("workspace_id", workspace.id)
+      .eq("is_active", true)
+      .order("brand_name", { ascending: true });
+    brands = (brandRows ?? []) as Pick<
+      Brand,
+      "id" | "brand_name" | "instagram_handle"
+    >[];
+  } catch {
+    // brand_accounts table may not exist in older migrations — degrade silently
+    brands = [];
+  }
+
   // ── fetch reels ──────────────────────────────────────────────────────────
+  // Query up to 100 Reels *per active brand* (plus unlinked legacy rows) so one
+  // high-volume brand never pushes another brand's Reels out of a global limit(100).
   // Three-level fallback handles environments where PostgREST schema cache
   // hasn't refreshed after a migration:
   //   Level 1: full join including brand_accounts and influencer_channels.brand_name
   //   Level 2: drop brand_accounts (migration 005 not cached)
   //   Level 3: drop brand_name from influencer_channels (migration 004 not cached)
-  let reels: typeof reelsLevel1.data = null;
-
-  const reelsLevel1 = await supabase
+  const level1Probe = await supabase
     .from("reels")
     .select(
       "*, influencer_channels(influencer_handle, campaign_tag, slack_channel_name, brand_name), brand_accounts(brand_name, instagram_handle)"
     )
     .eq("workspace_id", workspace.id)
     .order("published_at", { ascending: false })
-    .limit(100);
+    .limit(brands.length > 0 ? 1 : 500);
 
-  if (!reelsLevel1.error) {
-    reels = reelsLevel1.data;
+  type ReelRow = NonNullable<typeof level1Probe.data>[number];
+  let reels: ReelRow[] | null = null;
+
+  if (!level1Probe.error) {
+    if (brands.length > 0) {
+      const perBrandResults = await Promise.all([
+        ...brands.map((b) =>
+          supabase
+            .from("reels")
+            .select(
+              "*, influencer_channels(influencer_handle, campaign_tag, slack_channel_name, brand_name), brand_accounts(brand_name, instagram_handle)"
+            )
+            .eq("workspace_id", workspace.id)
+            .eq("brand_account_id", b.id)
+            .order("published_at", { ascending: false })
+            .limit(100)
+        ),
+        supabase
+          .from("reels")
+          .select(
+            "*, influencer_channels(influencer_handle, campaign_tag, slack_channel_name, brand_name), brand_accounts(brand_name, instagram_handle)"
+          )
+          .eq("workspace_id", workspace.id)
+          .is("brand_account_id", null)
+          .order("published_at", { ascending: false })
+          .limit(100),
+      ]);
+
+      const byId = new Map<string, ReelRow>();
+      for (const res of perBrandResults) {
+        for (const row of res.data ?? []) {
+          byId.set(row.id, row);
+        }
+      }
+      reels = Array.from(byId.values()).sort(
+        (a, b) =>
+          new Date(b.published_at).getTime() -
+          new Date(a.published_at).getTime()
+      );
+    } else {
+      reels = level1Probe.data;
+    }
   } else {
     // Level 2: brand_accounts column missing from schema cache
     const reelsLevel2 = await supabase
@@ -56,7 +114,7 @@ async function OverviewContent() {
       )
       .eq("workspace_id", workspace.id)
       .order("published_at", { ascending: false })
-      .limit(100);
+      .limit(500);
 
     if (!reelsLevel2.error) {
       reels = reelsLevel2.data;
@@ -69,7 +127,7 @@ async function OverviewContent() {
         )
         .eq("workspace_id", workspace.id)
         .order("published_at", { ascending: false })
-        .limit(100);
+        .limit(500);
 
       reels = reelsLevel3.data ?? null;
     }
@@ -126,22 +184,7 @@ async function OverviewContent() {
   );
   const dedupedReels = dedupedEntries.map((entry) => entry.reel);
 
-  // ── fetch brands for filter dropdown ─────────────────────────────────────
-  let brands: Pick<Brand, "id" | "brand_name">[] = [];
-  try {
-    const { data: brandRows } = await supabase
-      .from("brand_accounts")
-      .select("id, brand_name")
-      .eq("workspace_id", workspace.id)
-      .eq("is_active", true)
-      .order("brand_name", { ascending: true });
-    brands = (brandRows ?? []) as Pick<Brand, "id" | "brand_name">[];
-  } catch {
-    // brand_accounts table may not exist in older migrations — degrade silently
-    brands = [];
-  }
-
-  // ── KPI totals (across all deduplicated reels, unaffected by filter) ─────
+  // ── KPI totals (used for empty state when dedupedReels.length === 0) ─────
   const totals: MetricTotals = {
     views: 0,
     reach: 0,
@@ -178,15 +221,15 @@ async function OverviewContent() {
   //   3. influencer_channels.brand_name  (set when configuring the influencer route)
   const reelEntries: ReelEntry[] = dedupedReels.map((reel) => {
     const rawBa = (reel as Record<string, unknown>).brand_accounts as
-      | { brand_name?: string }
-      | Array<{ brand_name?: string }>
+      | { brand_name?: string; instagram_handle?: string }
+      | Array<{ brand_name?: string; instagram_handle?: string }>
       | null
       | undefined;
     const ba = Array.isArray(rawBa) ? rawBa[0] : rawBa;
 
     const rawCh = (reel as Record<string, unknown>).influencer_channels as
-      | { brand_name?: string | null }
-      | Array<{ brand_name?: string | null }>
+      | { brand_name?: string | null; influencer_handle?: string | null }
+      | Array<{ brand_name?: string | null; influencer_handle?: string | null }>
       | null
       | undefined;
     const ch = Array.isArray(rawCh) ? rawCh[0] : rawCh;
@@ -197,10 +240,20 @@ async function OverviewContent() {
       ch?.brand_name?.trim() ||
       null;
 
+    const resolvedHandle =
+      (ba?.instagram_handle || ch?.influencer_handle || "")
+        .replace(/^@/, "")
+        .trim()
+        .toLowerCase() || null;
+
     return {
       reel: reel as ReelEntry["reel"],
       metric: latestMetricByReel.get(reel.id) ?? null,
+      brandAccountId:
+        (reel as { brand_account_id?: string | null }).brand_account_id ??
+        null,
       brandName: resolvedBrandName,
+      instagramHandle: resolvedHandle,
     };
   });
 
@@ -220,57 +273,57 @@ async function OverviewContent() {
         <OverviewActions />
       </div>
 
-      {/* ── KPI summary cards ── */}
-      <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
-        {kpiCards.map((card) => {
-          const Icon = card.icon;
-          return (
-            <div
-              key={card.label}
-              className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs"
-            >
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-medium uppercase tracking-wide text-slate-500">
-                  {card.label}
-                </span>
-                <Icon className="h-4 w-4 text-indigo-600" />
-              </div>
-              <p className="mt-2.5 text-2xl font-bold text-slate-900">
-                {formatNumber(card.value)}
+      {/* ── KPI summary cards + Reels grid ── */}
+      {dedupedReels.length === 0 ? (
+        <>
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
+            {kpiCards.map((card) => {
+              const Icon = card.icon;
+              return (
+                <div
+                  key={card.label}
+                  className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-medium uppercase tracking-wide text-slate-500">
+                      {card.label}
+                    </span>
+                    <Icon className="h-4 w-4 text-indigo-600" />
+                  </div>
+                  <p className="mt-2.5 text-2xl font-bold text-slate-900">
+                    {formatNumber(card.value)}
+                  </p>
+                </div>
+              );
+            })}
+          </div>
+          <section className="space-y-4">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900">
+                Recent Tracked Reels
+              </h2>
+              <p className="text-xs text-slate-500">
+                Click Approve or Request Edit in Slack to update status in real time.
               </p>
             </div>
-          );
-        })}
-      </div>
-
-      {/* ── Reels grid with brand filter + sort (client component) ── */}
-      {dedupedReels.length === 0 ? (
-        <section className="space-y-4">
-          <div>
-            <h2 className="text-base font-semibold text-slate-900">
-              Recent Tracked Reels
-            </h2>
-            <p className="text-xs text-slate-500">
-              Click Approve or Request Edit in Slack to update status in real time.
-            </p>
-          </div>
-          <div className="flex flex-col items-center justify-center rounded-xl border border-slate-200 bg-white px-6 py-14 text-center shadow-xs">
-            <Film className="h-10 w-10 text-slate-300" />
-            <h3 className="mt-3 text-sm font-semibold text-slate-900">
-              No Reels ingested yet
-            </h3>
-            <p className="mt-1 max-w-sm text-xs text-slate-500">
-              Add an influencer channel mapping and use &ldquo;Test Ingest
-              Reel&rdquo; on the Influencer Routing page to simulate a webhook.
-            </p>
-            <Link
-              href="/dashboard/influencers"
-              className="mt-4 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
-            >
-              Configure Influencer Routing
-            </Link>
-          </div>
-        </section>
+            <div className="flex flex-col items-center justify-center rounded-xl border border-slate-200 bg-white px-6 py-14 text-center shadow-xs">
+              <Film className="h-10 w-10 text-slate-300" />
+              <h3 className="mt-3 text-sm font-semibold text-slate-900">
+                No Reels ingested yet
+              </h3>
+              <p className="mt-1 max-w-sm text-xs text-slate-500">
+                Add an influencer channel mapping and use &ldquo;Test Ingest
+                Reel&rdquo; on the Influencer Routing page to simulate a webhook.
+              </p>
+              <Link
+                href="/dashboard/influencers"
+                className="mt-4 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
+              >
+                Configure Influencer Routing
+              </Link>
+            </div>
+          </section>
+        </>
       ) : (
         <ReelsGrid entries={reelEntries} brands={brands} />
       )}

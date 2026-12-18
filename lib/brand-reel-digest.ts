@@ -106,8 +106,7 @@ function addDays(y: number, m: number, d: number, delta: number) {
 
 /** Human-readable weekday + date label for a {y, m, d} tuple. */
 function labelFor(y: number, m: number, d: number) {
-  const weekday = WEEKDAYS[new Date(Date.UTC(y, m - 1, d)).getUTCDay()];
-  return { weekday, date: `${pad(d)} ${MONTHS[m - 1]} ${y}` };
+  return formatCalendarDate(y, m, d);
 }
 
 /**
