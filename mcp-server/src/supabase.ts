@@ -76,6 +76,7 @@ export interface EnrichedReel {
 }
 
 export interface ReelQueryFilters {
+  brand_id?: string;
   brand_name?: string;
   influencer_handle?: string;
   start_date?: string;
@@ -339,7 +340,9 @@ export async function fetchWorkspaceReelsWithMetrics(
   const campById = new Map(campaigns.map((c) => [c.id, c]));
 
   let matchedBrandIds: string[] | null = null;
-  if (filters.brand_name) {
+  if (filters.brand_id) {
+    matchedBrandIds = [filters.brand_id];
+  } else if (filters.brand_name) {
     const q = filters.brand_name.replace(/^@/, "").trim().toLowerCase();
     matchedBrandIds = brands
       .filter(

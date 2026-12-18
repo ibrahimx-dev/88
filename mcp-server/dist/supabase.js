@@ -204,7 +204,10 @@ export async function fetchWorkspaceReelsWithMetrics(filters = {}) {
     const infById = new Map(influencers.map((i) => [i.id, i]));
     const campById = new Map(campaigns.map((c) => [c.id, c]));
     let matchedBrandIds = null;
-    if (filters.brand_name) {
+    if (filters.brand_id) {
+        matchedBrandIds = [filters.brand_id];
+    }
+    else if (filters.brand_name) {
         const q = filters.brand_name.replace(/^@/, "").trim().toLowerCase();
         matchedBrandIds = brands
             .filter((b) => b.brand_name.toLowerCase().includes(q) ||

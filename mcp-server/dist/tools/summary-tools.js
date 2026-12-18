@@ -165,5 +165,138 @@ export function registerSummaryTools(server) {
             top_3_reels: topReels,
         });
     });
+    // 12. compare_periods
+    const dateYmdSchema = z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Expected YYYY-MM-DD date format");
+    const pctChange = (curr, prev) => {
+        if (prev === 0)
+            return curr > 0 ? null : 0;
+        return Math.round(((curr - prev) / prev) * 10000) / 100;
+    };
+    const toPeriodMetrics = (reels) => {
+        const agg = aggregateEngagement(reels);
+        return {
+            reelsCount: agg.reel_count,
+            views: agg.totals.views ?? 0,
+            reach: agg.totals.reach ?? 0,
+            likes: agg.totals.likes ?? 0,
+            comments: agg.totals.comments ?? 0,
+            shares: agg.totals.shares ?? 0,
+        };
+    };
+    server.registerTool("compare_periods", {
+        description: "Compare aggregated feed Reel metrics (excluding Trial Reels) across two custom date ranges using IST (+05:30) day boundaries.",
+        inputSchema: {
+            brandId: z.string().trim().min(1).optional(),
+            brandName: z.string().trim().min(1).optional(),
+            currentStart: dateYmdSchema,
+            currentEnd: dateYmdSchema,
+            previousStart: dateYmdSchema,
+            previousEnd: dateYmdSchema,
+        },
+        annotations: {
+            readOnlyHint: true,
+            openWorldHint: false,
+        },
+    }, async (args) => {
+        try {
+            const [currentRes, previousRes] = await Promise.all([
+                fetchWorkspaceReelsWithMetrics({
+                    brand_id: args.brandId,
+                    brand_name: args.brandName,
+                    start_date: args.currentStart,
+                    end_date: args.currentEnd,
+                }),
+                fetchWorkspaceReelsWithMetrics({
+                    brand_id: args.brandId,
+                    brand_name: args.brandName,
+                    start_date: args.previousStart,
+                    end_date: args.previousEnd,
+                }),
+            ]);
+            const matchedBrand = args.brandId
+                ? currentRes.brands.find((b) => b.id === args.brandId)
+                : args.brandName
+                    ? currentRes.brands.find((b) => b.brand_name.toLowerCase().includes(args.brandName.toLowerCase()) ||
+                        b.instagram_handle.toLowerCase().includes(args.brandName.toLowerCase()))
+                    : undefined;
+            const currentMetrics = toPeriodMetrics(currentRes.reels);
+            const previousMetrics = toPeriodMetrics(previousRes.reels);
+            return jsonToolResult({
+                brand: matchedBrand
+                    ? {
+                        id: matchedBrand.id,
+                        name: matchedBrand.brand_name,
+                        instagramHandle: matchedBrand.instagram_handle,
+                    }
+                    : args.brandName ?? args.brandId ?? "All Brands",
+                timezone: currentRes.workspace.timezone,
+                currentPeriod: {
+                    start: args.currentStart,
+                    end: args.currentEnd,
+                    metrics: currentMetrics,
+                },
+                previousPeriod: {
+                    start: args.previousStart,
+                    end: args.previousEnd,
+                    metrics: previousMetrics,
+                },
+                deltaPct: {
+                    reelsCount: pctChange(currentMetrics.reelsCount, previousMetrics.reelsCount),
+                    views: pctChange(currentMetrics.views, previousMetrics.views),
+                    reach: pctChange(currentMetrics.reach, previousMetrics.reach),
+                    likes: pctChange(currentMetrics.likes, previousMetrics.likes),
+                    comments: pctChange(currentMetrics.comments, previousMetrics.comments),
+                    shares: pctChange(currentMetrics.shares, previousMetrics.shares),
+                },
+            });
+        }
+        catch (err) {
+            return {
+                content: [
+                    {
+                        type: "text",
+                        text: err instanceof Error ? err.message : "Failed to compare periods",
+                    },
+                ],
+                isError: true,
+            };
+        }
+    });
+    // Reusable Prompt: monthly_client_report
+    server.registerPrompt("monthly_client_report", {
+        description: "Generate a client-ready monthly Instagram Reel performance report comparing two periods.",
+        argsSchema: {
+            brandName: z.string().trim().min(1),
+            currentStart: dateYmdSchema,
+            currentEnd: dateYmdSchema,
+            previousStart: dateYmdSchema,
+            previousEnd: dateYmdSchema,
+        },
+    }, async (args) => ({
+        messages: [
+            {
+                role: "user",
+                content: {
+                    type: "text",
+                    text: [
+                        `Prepare a client-ready monthly Instagram Reel report for "${args.brandName}".`,
+                        "",
+                        "Steps:",
+                        `1. Call \`compare_periods\` with brandName="${args.brandName}", currentStart="${args.currentStart}", currentEnd="${args.currentEnd}", previousStart="${args.previousStart}", previousEnd="${args.previousEnd}".`,
+                        `2. Call \`get_top_reels\` (or \`get_reels\`) for brand_name="${args.brandName}" sorted by \`reach\` with limit=10 for ${args.currentStart} to ${args.currentEnd} (Trial Reels are excluded).`,
+                        "",
+                        "Format the final report with these exact sections:",
+                        "- **Executive Summary** (3 concise bullets)",
+                        "- **MoM Metrics Table with % Change** (Reels, Views, Reach, Likes, Comments, Shares)",
+                        "- **Top 3 Performing Reels & Why They Worked** (include Reel links and metrics)",
+                        "- **Underperforming Reels / Watch-outs**",
+                        "- **Actionable Recommendations for Next Month**",
+                    ].join("\n"),
+                },
+            },
+        ],
+    }));
 }
 //# sourceMappingURL=summary-tools.js.map

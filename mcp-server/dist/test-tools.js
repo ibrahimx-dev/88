@@ -27,7 +27,7 @@ async function main() {
         const listed = await client.listTools();
         const names = listed.tools.map((t) => t.name).sort();
         console.log("Registered tools (" + names.length + "):", names.join(", "));
-        assert.equal(names.length, 11, "Expected exactly 11 tools");
+        assert.equal(names.length, 12, "Expected exactly 12 tools");
         const r1 = await callTool(client, "get_reels", { brand_name: "Milkymist", limit: 3 });
         console.log("1. get_reels:", { total_matched: r1.pagination.total_matched, returned: r1.pagination.returned });
         const r2 = await callTool(client, "get_top_reels", { sort_by: "views", limit: 3 });
@@ -68,7 +68,34 @@ async function main() {
             views: r11.current_month.totals.views,
             reach: r11.current_month.totals.reach,
         });
-        console.log("\nALL 11 MCP TOOLS PASSED AGAINST LIVE SUPABASE!");
+        const r12 = await callTool(client, "compare_periods", {
+            brandName: "Milkymist",
+            currentStart: "2026-12-01",
+            currentEnd: "2026-12-31",
+            previousStart: "2026-11-01",
+            previousEnd: "2026-11-30",
+        });
+        console.log("12. compare_periods:", {
+            brand: r12.brand,
+            current_reels: r12.currentPeriod.metrics.reelsCount,
+            previous_reels: r12.previousPeriod.metrics.reelsCount,
+            deltaPct: r12.deltaPct,
+        });
+        const prompts = await client.listPrompts();
+        assert.ok(prompts.prompts.some((p) => p.name === "monthly_client_report"), "Expected monthly_client_report prompt");
+        const promptRes = await client.getPrompt({
+            name: "monthly_client_report",
+            arguments: {
+                brandName: "Milkymist",
+                currentStart: "2026-12-01",
+                currentEnd: "2026-12-31",
+                previousStart: "2026-11-01",
+                previousEnd: "2026-11-30",
+            },
+        });
+        assert.ok(promptRes.messages.length > 0, "Expected prompt messages");
+        console.log("13. monthly_client_report prompt: OK");
+        console.log("\nALL 12 MCP TOOLS + PROMPT PASSED AGAINST LIVE SUPABASE!");
     }
     finally {
         await client.close();
